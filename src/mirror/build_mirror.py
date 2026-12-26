@@ -108,6 +108,12 @@ def _pick_thumbnail(version: dict) -> str:
     if not images:
         return ""
     raw = images[0].get("url") or ""
+    # Civitai now returns original=true URLs; ask the CDN for a 450px
+    # derivative instead of shipping full-size covers to old hardware.
+    # Video covers need anim=false or the "thumbnail" is an mp4.
+    if "original=true" in raw:
+        params = "anim=false,width=450" if raw.split("?")[0].endswith(".mp4") else "width=450"
+        return raw.replace("original=true", params)
     if "width=" in raw:
         return re.sub(r"width=\d+", "width=450", raw)
     return raw
