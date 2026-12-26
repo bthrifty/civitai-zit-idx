@@ -3,7 +3,7 @@ name: Build Mirror Data
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "9 */6 * * *"
 
 permissions:
   contents: read
