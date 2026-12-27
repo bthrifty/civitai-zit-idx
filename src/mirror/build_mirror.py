@@ -127,6 +127,36 @@ def _pick_primary_file(version: dict) -> dict:
     return files[0] if files else {}
 
 
+def _load_tag_aliases() -> dict:
+    path = Path(__file__).with_name("tag_aliases.json")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return {k: v for k, v in data.items() if not k.startswith("_")}
+
+
+TAG_ALIASES = _load_tag_aliases()
+
+
+def canonical_tags(tags: List[str]) -> List[str]:
+    """Translation layer beside Civitai's tags, never instead of them.
+    Alias map is curated/readable; null quarantines creator/spam/filler;
+    tags over 35 chars are pasted prompts, not tags, and stay raw-only."""
+    out: List[str] = []
+    seen = set()
+    for tag in tags or []:
+        key = str(tag).strip().lower()
+        if not key or len(key) > 35:
+            continue
+        canon = TAG_ALIASES.get(key, key)
+        if not canon or canon in seen:
+            continue
+        seen.add(canon)
+        out.append(canon)
+    return out
+
+
 def normalize_records(items: List[dict]) -> List[dict]:
     by_version_id: Dict[int, dict] = {}
 
@@ -156,6 +186,7 @@ def normalize_records(items: List[dict]) -> List[dict]:
                 "description": (version.get("description") or item.get("description") or ""),
                 "trigger_words": version.get("trainedWords") or [],
                 "tags": item.get("tags") or [],
+                "tags_canonical": canonical_tags(item.get("tags") or []),
                 "thumbnail_url": _pick_thumbnail(version),
                 "download_url": version.get("downloadUrl") or primary_file.get("downloadUrl") or "",
                 "stats": item.get("stats") or {},
