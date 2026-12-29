@@ -189,6 +189,14 @@ def normalize_records(items: List[dict]) -> List[dict]:
                 "tags_canonical": canonical_tags(item.get("tags") or []),
                 "thumbnail_url": _pick_thumbnail(version),
                 "download_url": version.get("downloadUrl") or primary_file.get("downloadUrl") or "",
+                # Civitai still hands out a downloadUrl for generation-only
+                # versions (usageControl="Generation"); the download endpoint
+                # then 401s. The list endpoint does not expose usageControl,
+                # so enrich_usage_control() fills these in where it matters.
+                "usage_control": version.get("usageControl"),
+                "availability": version.get("availability"),
+                "paid_access": bool(version.get("paidAccess")),
+                "downloadable": None,
                 "stats": item.get("stats") or {},
                 "file": {
                     "name": primary_file.get("name") or "",
@@ -206,6 +214,44 @@ def normalize_records(items: List[dict]) -> List[dict]:
     records = list(by_version_id.values())
     records.sort(key=lambda r: (int(r["version_id"]), int(r["model_id"])))
     return records
+
+
+VERSION_API_URL = "https://civitai.red/api/v1/model-versions"
+
+
+def enrich_usage_control(records: List[dict], headers: Dict[str, str],
+                         pause_seconds: float = 0.1, max_checks: int = 400) -> dict:
+    """Mark generation-only versions (download prohibited, endpoint 401s).
+
+    Only the per-version endpoint exposes usageControl; checking all ~11k
+    versions every run is wasteful. A generation-only version can never
+    accumulate downloads, so zero-download versions are the suspects, plus
+    paid-access ones. Versions with downloads are downloadable by evidence.
+    A creator flipping Download->Generation after downloads would be missed
+    until downloads stop mattering; acceptable, and stated in the manifest.
+    """
+    checked = generation_only = 0
+    for rec in records:
+        downloads = (rec.get("stats") or {}).get("downloadCount") or 0
+        if downloads > 0 and not rec.get("paid_access"):
+            rec["downloadable"] = True
+            continue
+        if checked >= max_checks:
+            continue
+        checked += 1
+        try:
+            data = fetch_json(f"{VERSION_API_URL}/{rec['version_id']}", headers=headers)
+        except Exception as exc:  # leave unknown; never fail the mirror on this
+            print(f"usageControl check failed for {rec['version_id']}: {exc}")
+            continue
+        rec["usage_control"] = data.get("usageControl")
+        rec["downloadable"] = rec["usage_control"] != "Generation"
+        if not rec["downloadable"]:
+            generation_only += 1
+        if pause_seconds > 0:
+            time.sleep(pause_seconds)
+    print(f"usageControl: checked {checked}, generation-only {generation_only}")
+    return {"usage_control_checked": checked, "generation_only": generation_only}
 
 
 def stable_json_bytes(obj) -> bytes:
@@ -286,6 +332,7 @@ def main() -> int:
 
     items, crawl_meta = crawl_all(headers=headers, pause_seconds=args.pause, max_pages=args.max_pages)
     records = normalize_records(items)
+    crawl_meta.update(enrich_usage_control(records, headers))
 
     write_output(records=records, out_dir=Path(args.out_dir), shard_count=args.shards, crawl_meta=crawl_meta)
     print(f"Mirror build complete. records={len(records)} shards={args.shards} out={args.out_dir}")
