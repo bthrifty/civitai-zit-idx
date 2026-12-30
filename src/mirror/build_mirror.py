@@ -3,16 +3,17 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import time
-import urllib.parse
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List
+
+try:
+    from .civitai import Civitai
+except ImportError:
+    from civitai import Civitai
 
 
-API_URL = "https://civitai.red/api/v1/models"
 DEFAULT_PARAMS = {
     "types": "LORA",
     "baseModels": "ZImageTurbo",
@@ -36,87 +37,6 @@ def read_token(cli_token: str, token_file: str) -> str:
             return path.read_text(encoding="utf-8").strip()
 
     return ""
-
-
-def build_headers(token: str) -> Dict[str, str]:
-    headers = {
-        "User-Agent": "civitai-mirror/1.0 (+github-actions)",
-        "Accept": "application/json",
-    }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    return headers
-
-
-def fetch_json(url: str, headers: Dict[str, str], timeout: int = 30) -> dict:
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def crawl_all(headers: Dict[str, str], pause_seconds: float, max_pages: int) -> Tuple[List[dict], dict]:
-    all_items: List[dict] = []
-    next_page_url = None
-    page = 1
-    pages_fetched = 0
-    seen_urls = set()
-
-    while True:
-        if next_page_url:
-            url = next_page_url
-        else:
-            params = dict(DEFAULT_PARAMS)
-            params["page"] = page
-            url = f"{API_URL}?{urllib.parse.urlencode(params)}"
-
-        if url in seen_urls:
-            print(f"Pagination loop detected at: {url}")
-            break
-        seen_urls.add(url)
-
-        print(f"Fetching page {page}: {url}")
-        data = fetch_json(url, headers=headers)
-        pages_fetched += 1
-        items = data.get("items", [])
-        if not items:
-            break
-
-        all_items.extend(items)
-
-        next_page_url = (data.get("metadata") or {}).get("nextPage")
-        if not next_page_url:
-            break
-
-        if max_pages > 0 and pages_fetched >= max_pages:
-            print(f"Reached max pages limit: {max_pages}")
-            break
-
-        page += 1
-        if pause_seconds > 0:
-            time.sleep(pause_seconds)
-
-    crawl_meta = {
-        "pages_fetched": pages_fetched,
-        "models_fetched": len(all_items),
-        "stopped_at": datetime.now(timezone.utc).isoformat(),
-    }
-    return all_items, crawl_meta
-
-
-def _pick_thumbnail(version: dict) -> str:
-    images = version.get("images") or []
-    if not images:
-        return ""
-    raw = images[0].get("url") or ""
-    # Civitai now returns original=true URLs; ask the CDN for a 450px
-    # derivative instead of shipping full-size covers to old hardware.
-    # Video covers need anim=false or the "thumbnail" is an mp4.
-    if "original=true" in raw:
-        params = "anim=false,width=450" if raw.split("?")[0].endswith(".mp4") else "width=450"
-        return raw.replace("original=true", params)
-    if "width=" in raw:
-        return re.sub(r"width=\d+", "width=450", raw)
-    return raw
 
 
 def _pick_primary_file(version: dict) -> dict:
@@ -170,6 +90,9 @@ def normalize_records(items: List[dict]) -> List[dict]:
 
             primary_file = _pick_primary_file(version)
             hashes = primary_file.get("hashes") or {}
+            gallery = Civitai.gallery(version, limit=6, width=450)
+            thumb_url = gallery[0]["url"] if gallery else ""
+            thumb_nsfw_level = gallery[0]["nsfw_level"] if gallery else None
 
             record = {
                 "model_id": model_id,
@@ -187,7 +110,9 @@ def normalize_records(items: List[dict]) -> List[dict]:
                 "trigger_words": version.get("trainedWords") or [],
                 "tags": item.get("tags") or [],
                 "tags_canonical": canonical_tags(item.get("tags") or []),
-                "thumbnail_url": _pick_thumbnail(version),
+                "thumbnail_url": thumb_url,
+                "thumbnail_nsfw_level": thumb_nsfw_level,
+                "gallery": gallery,
                 "download_url": version.get("downloadUrl") or primary_file.get("downloadUrl") or "",
                 # Civitai still hands out a downloadUrl for generation-only
                 # versions (usageControl="Generation"); the download endpoint
@@ -216,10 +141,7 @@ def normalize_records(items: List[dict]) -> List[dict]:
     return records
 
 
-VERSION_API_URL = "https://civitai.red/api/v1/model-versions"
-
-
-def enrich_usage_control(records: List[dict], headers: Dict[str, str],
+def enrich_usage_control(records: List[dict], client: Civitai,
                          pause_seconds: float = 0.1, max_checks: int = 400) -> dict:
     """Mark generation-only versions (download prohibited, endpoint 401s).
 
@@ -240,7 +162,7 @@ def enrich_usage_control(records: List[dict], headers: Dict[str, str],
             continue
         checked += 1
         try:
-            data = fetch_json(f"{VERSION_API_URL}/{rec['version_id']}", headers=headers)
+            data = client.version(rec["version_id"])
         except Exception as exc:  # leave unknown; never fail the mirror on this
             print(f"usageControl check failed for {rec['version_id']}: {exc}")
             continue
@@ -328,11 +250,11 @@ def main() -> int:
         raise ValueError("--shards must be > 0")
 
     token = read_token(args.token, args.token_file)
-    headers = build_headers(token)
+    client = Civitai(token=token)
 
-    items, crawl_meta = crawl_all(headers=headers, pause_seconds=args.pause, max_pages=args.max_pages)
+    items, crawl_meta = client.iter_models(DEFAULT_PARAMS, pause=args.pause, max_pages=args.max_pages)
     records = normalize_records(items)
-    crawl_meta.update(enrich_usage_control(records, headers))
+    crawl_meta.update(enrich_usage_control(records, client))
 
     write_output(records=records, out_dir=Path(args.out_dir), shard_count=args.shards, crawl_meta=crawl_meta)
     print(f"Mirror build complete. records={len(records)} shards={args.shards} out={args.out_dir}")
